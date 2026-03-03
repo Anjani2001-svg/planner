@@ -1,105 +1,156 @@
+# auth.py
+from __future__ import annotations
+
+import time
+from typing import Dict, Any, Optional
+
 import streamlit as st
 import bcrypt
 
 
-def _get_users():
+# -----------------------------
+# Secrets loading
+# -----------------------------
+def _get_users() -> Dict[str, Dict[str, Any]]:
     """
-    Reads users from Streamlit Secrets.
-
-    Expected format in Secrets:
+    Expected Streamlit secrets structure:
 
     [USERS]
-    admin = { hash = "$2b$12$....", role = "admin" }
-    viewer = { hash = "$2b$12$....", role = "viewer" }
+    admin  = { hash = "$2b$12$...", role = "admin" }
+    staff  = { hash = "$2b$12$...", role = "staff" }
+
+    Returns: dict mapping username -> {"hash": "...", "role": "..."}
     """
-    try:
-        return st.secrets.get("USERS", {})
-    except Exception:
+    users = st.secrets.get("USERS", None)
+    if users is None:
         return {}
+    if isinstance(users, dict):
+        # Streamlit returns nested TOML structures as dicts
+        return users
+    return {}
 
 
-def login_box():
-    st.sidebar.subheader("Login")
+def _verify_password(password: str, stored_hash: str) -> bool:
+    """
+    Safely verify bcrypt password. Never raise.
+    """
+    if not stored_hash or not isinstance(stored_hash, str):
+        return False
 
-    username = st.sidebar.text_input("Username", key="auth_user")
-    password = st.sidebar.text_input("Password", type="password", key="auth_pass")
+    # bcrypt hashes typically start with $2a$, $2b$, or $2y$
+    if not stored_hash.startswith("$2"):
+        return False
 
-    if st.sidebar.button("Sign in"):
-
-        users = _get_users()
-
-        if username not in users:
-            st.sidebar.error("Invalid username or password.")
-            return
-
-        user = users[username]
-
-        stored_hash = user.get("hash")
-
-        # ---- SAFETY CHECKS ----
-        if not stored_hash:
-            st.sidebar.error("User misconfigured: missing password hash.")
-            return
-
-        if not isinstance(stored_hash, str):
-            st.sidebar.error("User misconfigured: invalid hash format.")
-            return
-
-        if not stored_hash.startswith("$2"):
-            st.sidebar.error("User misconfigured: invalid bcrypt hash.")
-            return
-
-        # ---- VERIFY PASSWORD ----
-        try:
-            password_ok = bcrypt.checkpw(
-                password.encode("utf-8"),
-                stored_hash.encode("utf-8")
-            )
-        except Exception:
-            st.sidebar.error("Password verification failed (invalid hash).")
-            return
-
-        if not password_ok:
-            st.sidebar.error("Invalid username or password.")
-            return
-
-        # ---- SUCCESS ----
-        st.session_state["auth"] = {
-            "username": username,
-            "role": user.get("role", "viewer"),
-        }
-
-        st.sidebar.success(
-            f"Signed in as {username} ({st.session_state['auth']['role']})"
+    try:
+        return bcrypt.checkpw(
+            password.encode("utf-8"),
+            stored_hash.encode("utf-8"),
         )
+    except Exception:
+        return False
 
-        st.rerun()
+
+# -----------------------------
+# Public helpers
+# -----------------------------
+def is_logged_in() -> bool:
+    return bool(st.session_state.get("auth", {}).get("ok"))
 
 
-def logout_button():
-    if "auth" in st.session_state:
-        username = st.session_state["auth"]["username"]
-        role = st.session_state["auth"]["role"]
+def current_user() -> Optional[str]:
+    if not is_logged_in():
+        return None
+    return st.session_state["auth"].get("user")
 
-        st.sidebar.caption(f"Signed in: {username} ({role})")
 
-        if st.sidebar.button("Sign out"):
-            st.session_state.pop("auth", None)
+def current_role() -> Optional[str]:
+    if not is_logged_in():
+        return None
+    return st.session_state["auth"].get("role")
+
+
+def is_admin() -> bool:
+    return current_role() == "admin"
+
+
+def logout() -> None:
+    st.session_state["auth"] = {"ok": False, "user": None, "role": None, "ts": None}
+
+
+def logout_button(where: str = "sidebar") -> None:
+    """
+    Show a logout button if logged in.
+    where: "sidebar" or "main"
+    """
+    if not is_logged_in():
+        return
+
+    label = f"Logout ({current_user()})"
+
+    if where == "main":
+        if st.button(label):
+            logout()
+            st.rerun()
+    else:
+        if st.sidebar.button(label):
+            logout()
             st.rerun()
 
 
-def require_login():
+def login_box(title: str = "Sign in") -> None:
+    """
+    Renders a login UI in the sidebar.
+    On success sets:
+      st.session_state["auth"] = {"ok": True, "user": <username>, "role": <role>, "ts": <epoch>}
+    """
+    users = _get_users()
+
+    st.sidebar.subheader(title)
+
+    if not users:
+        st.sidebar.error("Login is not configured: missing [USERS] in Secrets.")
+        return
+
+    username = st.sidebar.text_input("Username", key="__login_user")
+    password = st.sidebar.text_input("Password", type="password", key="__login_pass")
+
+    if st.sidebar.button("Sign in"):
+        user = users.get(username)
+        if not user or not isinstance(user, dict):
+            st.sidebar.error("Invalid username or password.")
+            return
+
+        stored_hash = user.get("hash")
+        role = user.get("role", "user")
+
+        if not stored_hash or not isinstance(stored_hash, str) or not stored_hash.startswith("$2"):
+            st.sidebar.error("Login is misconfigured (invalid bcrypt hash in Secrets).")
+            return
+
+        ok = _verify_password(password, stored_hash)
+        if not ok:
+            st.sidebar.error("Invalid username or password.")
+            return
+
+        st.session_state["auth"] = {
+            "ok": True,
+            "user": username,
+            "role": role,
+            "ts": int(time.time()),
+        }
+        st.sidebar.success("Signed in.")
+        st.rerun()
+
+
+def require_login() -> None:
+    """
+    Call this near the top of app.py.
+    If not logged in, shows login and stops app execution.
+    """
     if "auth" not in st.session_state:
+        logout()
+
+    if not is_logged_in():
         st.warning("Please sign in to continue.")
         login_box()
-        st.stop()
-
-
-def is_admin():
-    return st.session_state.get("auth", {}).get("role") == "admin"
-
-
-def guard_admin(action_label="This action"):
-    if not is_admin():
-        st.error(f"{action_label} requires admin access.")
         st.stop()
